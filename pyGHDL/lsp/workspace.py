@@ -1,6 +1,7 @@
 import logging
 import os
 import json
+from glob import glob
 from ctypes import byref
 import pyGHDL.libghdl as libghdl
 import pyGHDL.libghdl.errorout_memory as errorout_memory
@@ -149,22 +150,86 @@ class Workspace(object):
             doc = self.create_document_from_sfe(sfe, filename, None)
         return doc
 
+    # add this helper somewhere in the class
+    def _expand_glob(self, name: str):
+        # Treat "has glob syntax" as wildcard mode.
+        is_glob = any(ch in name for ch in ["*", "?", "[", "]"])
+        if not is_glob:
+            return [name]
+
+        # Expand relative-to-project-root, same semantics as add_vhdl_file().
+        # glob() will return matches as paths based on the pattern we pass in.
+        pattern = os.path.join(self._root_path, name)
+
+        matches = glob(pattern, recursive=True)
+
+        # Return paths relative to root if you want; otherwise keep absolute.
+        # Since add_vhdl_file() itself will re-join relative names with _root_path,
+        # we return relative paths here.
+        out = []
+        for m in matches:
+            # If glob returned an absolute path, convert back to a root-relative one.
+            # This makes the subsequent add_vhdl_file() behave consistently.
+            try:
+                rel = os.path.relpath(m, self._root_path)
+            except ValueError:
+                # Different drives on Windows; fall back to absolute
+                rel = m
+            out.append(rel)
+        return out
+
     def add_vhdl_file(self, name, lib):
-        log.info("loading %s in library %s", name, lib)
-        if os.path.isabs(name):
-            absname = name
-        else:
-            absname = os.path.join(self._root_path, name)
-        # Create a document for this file.
-        try:
-            fd = open(absname, "rb")
-            sfe = document.Document.load(fd.read(), self._root_path, name)
-            fd.close()
-        except OSError as err:
-            self._server.show_message(lsp.MessageType.Error, f"cannot load {name}: {err.strerror}")
+        # NEW: expand wildcards
+        expanded = self._expand_glob(name)
+
+        # If user asked for a glob and it matched nothing, error out.
+        if any(ch in name for ch in ["*", "?", "[", "]"]) and not expanded:
+            self._server.show_message(
+                lsp.MessageType.Error,
+                f"cannot load {name}: glob pattern matched no files"
+            )
             return
-        doc = self.create_document_from_sfe(sfe, absname, lib)
-        doc.parse_document()
+
+        # Load each concrete file
+        for concrete in expanded:
+            log.info("loading %s in library %s", concrete, lib)
+
+            if os.path.isabs(concrete):
+                absname = concrete
+            else:
+                absname = os.path.join(self._root_path, concrete)
+
+            # Create a document for this file.
+            try:
+                fd = open(absname, "rb")
+                sfe = document.Document.load(fd.read(), self._root_path, concrete)
+                fd.close()
+            except OSError as err:
+                self._server.show_message(
+                    lsp.MessageType.Error,
+                    f"cannot load {concrete}: {err.strerror}"
+                )
+                continue
+
+            doc = self.create_document_from_sfe(sfe, absname, lib)
+            doc.parse_document()
+
+    # def add_vhdl_file(self, name, lib):
+    #     log.info("loading %s in library %s", name, lib)
+    #     if os.path.isabs(name):
+    #         absname = name
+    #     else:
+    #         absname = os.path.join(self._root_path, name)
+    #     # Create a document for this file.
+    #     try:
+    #         fd = open(absname, "rb")
+    #         sfe = document.Document.load(fd.read(), self._root_path, name)
+    #         fd.close()
+    #     except OSError as err:
+    #         self._server.show_message(lsp.MessageType.Error, f"cannot load {name}: {err.strerror}")
+    #         return
+    #     doc = self.create_document_from_sfe(sfe, absname, lib)
+    #     doc.parse_document()
 
     def read_project(self):
         prj_file = os.path.join(self.root_path, "hdl-prj.json")
